@@ -1,0 +1,124 @@
+name: Build metamcp ARM64 (GHCR)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/build.yml
+  schedule:
+    - cron: '57 3 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Force rebuild even if upstream Umbrella commit matches GHCR
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: build-metamcp
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        run: git clone --depth=1 --branch main "https://github.com/${GITHUB_REPOSITORY}.git" .
+
+      - name: Compute lowercase GHCR owner
+        id: meta
+        run: |
+          owner="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
+          echo "owner=${owner}" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve latest Umbrella-IT-Group/metamcp commit
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          upstream_sha="$(curl -fsSL \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            https://api.github.com/repos/Umbrella-IT-Group/metamcp/commits/umbrella | jq -r '.sha // empty')"
+          if [ -z "${upstream_sha}" ]; then
+            echo "Failed to resolve latest Umbrella-IT-Group/metamcp umbrella commit" >&2
+            exit 1
+          fi
+          upstream_short="${upstream_sha:0:7}"
+          echo "upstream_sha=${upstream_sha}" >> "$GITHUB_OUTPUT"
+          echo "upstream_short=${upstream_short}" >> "$GITHUB_OUTPUT"
+          echo "Latest Umbrella-IT-Group/metamcp commit: ${upstream_sha} (${upstream_short})"
+
+          fingerprint_raw="umbrella=${upstream_sha}"
+          fingerprint="$(printf '%s' "${fingerprint_raw}" | sha256sum | awk '{print $1}')"
+          echo "fingerprint=${fingerprint}" >> "$GITHUB_OUTPUT"
+          echo "Computed upstream fingerprint: ${fingerprint}"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check if rebuild is needed
+        id: ghcr
+        run: |
+          image="ghcr.io/${{ steps.meta.outputs.owner }}/metamcp:latest"
+          desired_fp="${{ steps.check.outputs.fingerprint }}"
+          force="false"
+          if [ "${{ inputs.force == true }}" = "true" ] || [ "${{ github.event_name == 'push' }}" = "true" ]; then
+            force="true"
+          fi
+
+          current_fp="$(docker buildx imagetools inspect --raw "${image}" 2>/dev/null | jq -r '.annotations["io.civiczai.upstream.fingerprint"] // empty')"
+
+          if [ "${force}" = "true" ]; then
+            echo "Force rebuild requested (event=${{ github.event_name }}, input.force=${{ inputs.force || false }}); building."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          elif [ -n "${current_fp}" ] && [ "${current_fp}" = "${desired_fp}" ]; then
+            echo "::notice::${image} upstream fingerprint matches (${desired_fp}); skipping build."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Upstream fingerprint changed or missing (current=${current_fp:-<none>}, desired=${desired_fp}); building."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Clone upstream Umbrella-IT-Group/metamcp
+        if: steps.ghcr.outputs.should_build == 'true'
+        run: |
+          git init upstream
+          git -C upstream fetch --depth=1 https://github.com/Umbrella-IT-Group/metamcp.git "${{ steps.check.outputs.upstream_sha }}"
+          git -C upstream checkout FETCH_HEAD
+
+      - name: Set up Docker Buildx
+        if: steps.ghcr.outputs.should_build == 'true'
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build and push linux/arm64 metamcp image
+        if: steps.ghcr.outputs.should_build == 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: ./upstream
+          file: ./upstream/Dockerfile
+          platforms: linux/arm64
+          provenance: mode=min
+          pull: true
+          push: true
+          no-cache: ${{ inputs.force == true }}
+          tags: |
+            ghcr.io/${{ steps.meta.outputs.owner }}/metamcp:latest
+            ghcr.io/${{ steps.meta.outputs.owner }}/metamcp:sha-${{ steps.check.outputs.upstream_short }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ steps.check.outputs.upstream_sha }}
+            org.opencontainers.image.description=ARM64 GHCR build of Umbrella-IT-Group/metamcp (umbrella branch)
+          annotations: |
+            index:io.civiczai.upstream.fingerprint=${{ steps.check.outputs.fingerprint }}
+            index:io.civiczai.upstream.umbrella-sha=${{ steps.check.outputs.upstream_sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
