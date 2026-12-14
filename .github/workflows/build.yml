@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - .github/workflows/build.yml
+      - Dockerfile.hardening
   schedule:
     - cron: '57 3 * * *'
   workflow_dispatch:
@@ -53,7 +54,11 @@ jobs:
           echo "upstream_short=${upstream_short}" >> "$GITHUB_OUTPUT"
           echo "Latest Umbrella-IT-Group/metamcp commit: ${upstream_sha} (${upstream_short})"
 
-          fingerprint_raw="umbrella=${upstream_sha}"
+          refresh_week="$(date -u +%G-W%V)"
+          hardening_sha="$(sha256sum Dockerfile.hardening | awk '{print $1}')"
+          echo "refresh_week=${refresh_week}" >> "$GITHUB_OUTPUT"
+
+          fingerprint_raw="umbrella=${upstream_sha};hardening=${hardening_sha};week=${refresh_week}"
           fingerprint="$(printf '%s' "${fingerprint_raw}" | sha256sum | awk '{print $1}')"
           echo "fingerprint=${fingerprint}" >> "$GITHUB_OUTPUT"
           echo "Computed upstream fingerprint: ${fingerprint}"
@@ -95,6 +100,12 @@ jobs:
           git -C upstream fetch --depth=1 https://github.com/Umbrella-IT-Group/metamcp.git "${{ steps.check.outputs.upstream_sha }}"
           git -C upstream checkout FETCH_HEAD
 
+      - name: Append hardened stage to upstream Dockerfile
+        if: steps.ghcr.outputs.should_build == 'true'
+        run: |
+          printf '\n' >> upstream/Dockerfile
+          cat Dockerfile.hardening >> upstream/Dockerfile
+
       - name: Set up Docker Buildx
         if: steps.ghcr.outputs.should_build == 'true'
         uses: docker/setup-buildx-action@v4
@@ -105,11 +116,14 @@ jobs:
         with:
           context: ./upstream
           file: ./upstream/Dockerfile
+          target: hardened
           platforms: linux/arm64
           provenance: mode=min
           pull: true
           push: true
           no-cache: ${{ inputs.force == true }}
+          build-args: |
+            DEBIAN_REFRESH_WEEK=${{ steps.check.outputs.refresh_week }}
           tags: |
             ghcr.io/${{ steps.meta.outputs.owner }}/metamcp:latest
             ghcr.io/${{ steps.meta.outputs.owner }}/metamcp:sha-${{ steps.check.outputs.upstream_short }}

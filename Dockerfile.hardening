@@ -1,0 +1,35 @@
+# Hardened final stage appended onto upstream Umbrella-IT-Group/metamcp Dockerfile
+FROM runner AS hardened
+USER root
+ARG DEBIAN_REFRESH_WEEK=initial
+
+# 1. Patch Debian Trixie OS CVEs (libbrotli CVE-2026-111497, perl, linux-libc-dev, libraw, libopenexr, etc.)
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*
+
+# 2. Upgrade global pnpm to latest (fixes bundled cross-spawn 7.0.3 CVE-2026-137199)
+#    and prevent pnpm from auto-downloading legacy pnpm@9.0.0 at container start
+ENV pnpm_config_manage_package_manager_versions=false
+RUN npm install -g pnpm@latest \
+    && rm -rf /root/.npm /tmp/*
+
+# 3. Replace esbuild@0.25.12 (Go 1.23.12 CVE-2025-68121) with latest esbuild (Go >=1.25)
+#    and verify both esbuild transform and drizzle-kit work before pushing
+RUN set -eu; \
+    ESBUILD_DIR="$(find /app/node_modules/.pnpm -maxdepth 3 -type d -path '*/esbuild@*/node_modules/esbuild' | head -n 1)"; \
+    ESBUILD_BIN_DIR="$(find /app/node_modules/.pnpm -maxdepth 3 -type d -path '*/@esbuild+linux-arm64@*/node_modules/@esbuild/linux-arm64' | head -n 1)"; \
+    if [ -n "${ESBUILD_DIR}" ] && [ -n "${ESBUILD_BIN_DIR}" ]; then \
+      mkdir -p /tmp/esbuild-upg && cd /tmp/esbuild-upg && npm init -y >/dev/null 2>&1 \
+      && npm install --no-audit --no-fund esbuild@latest >/dev/null 2>&1; \
+      rm -rf "${ESBUILD_DIR:?}"/* "${ESBUILD_BIN_DIR:?}"/*; \
+      cp -a /tmp/esbuild-upg/node_modules/esbuild/. "${ESBUILD_DIR}/"; \
+      cp -a /tmp/esbuild-upg/node_modules/@esbuild/linux-arm64/. "${ESBUILD_BIN_DIR}/"; \
+      chown -R nextjs:nodejs "${ESBUILD_DIR}" "${ESBUILD_BIN_DIR}"; \
+      rm -rf /tmp/esbuild-upg /root/.npm; \
+      node -e "const es = require('${ESBUILD_DIR}'); es.transformSync('const x: number = 1;', { loader: 'ts' }); console.log('esbuild ok:', es.version);"; \
+      cd /app/apps/backend && pnpm exec drizzle-kit --version; \
+    fi
+
+USER nextjs
