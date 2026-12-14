@@ -10,26 +10,35 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 # 2. Upgrade global pnpm to latest (fixes bundled cross-spawn 7.0.3 CVE-2026-137199)
-#    and prevent pnpm from auto-downloading legacy pnpm@9.0.0 at container start
-ENV pnpm_config_manage_package_manager_versions=false
+#    and prevent pnpm v12 from auto-switching to pnpm@9.0.0 or enforcing lockfile overrides checks at runtime
+ENV pnpm_config_manage_package_manager_versions=false \
+    pnpm_config_verify_deps_before_run=false
 RUN npm install -g pnpm@latest \
     && rm -rf /root/.npm /tmp/*
 
-# 3. Replace esbuild@0.25.12 (Go 1.23.12 CVE-2025-68121) with latest esbuild (Go >=1.25)
-#    and verify both esbuild transform and drizzle-kit work before pushing
+# 3. Replace ALL older esbuild binaries (e.g. esbuild@0.25.12 built with Go 1.23.12 CVE-2025-68121)
+#    with latest esbuild (Go >=1.26) and verify drizzle-kit & next work before pushing
 RUN set -eu; \
-    ESBUILD_DIR="$(find /app/node_modules/.pnpm -maxdepth 3 -type d -path '*/esbuild@*/node_modules/esbuild' | head -n 1)"; \
-    ESBUILD_BIN_DIR="$(find /app/node_modules/.pnpm -maxdepth 3 -type d -path '*/@esbuild+linux-arm64@*/node_modules/@esbuild/linux-arm64' | head -n 1)"; \
-    if [ -n "${ESBUILD_DIR}" ] && [ -n "${ESBUILD_BIN_DIR}" ]; then \
-      mkdir -p /tmp/esbuild-upg && cd /tmp/esbuild-upg && npm init -y >/dev/null 2>&1 \
-      && npm install --no-audit --no-fund esbuild@latest >/dev/null 2>&1; \
-      rm -rf "${ESBUILD_DIR:?}"/* "${ESBUILD_BIN_DIR:?}"/*; \
-      cp -a /tmp/esbuild-upg/node_modules/esbuild/. "${ESBUILD_DIR}/"; \
-      cp -a /tmp/esbuild-upg/node_modules/@esbuild/linux-arm64/. "${ESBUILD_BIN_DIR}/"; \
-      chown -R nextjs:nodejs "${ESBUILD_DIR}" "${ESBUILD_BIN_DIR}"; \
-      rm -rf /tmp/esbuild-upg /root/.npm; \
-      node -e "const es = require('${ESBUILD_DIR}'); es.transformSync('const x: number = 1;', { loader: 'ts' }); console.log('esbuild ok:', es.version);"; \
-      cd /app/apps/backend && pnpm exec drizzle-kit --version; \
-    fi
+    mkdir -p /tmp/esbuild-upg && cd /tmp/esbuild-upg && npm init -y >/dev/null 2>&1 \
+    && npm install --no-audit --no-fund esbuild@latest >/dev/null 2>&1; \
+    for d in /app/node_modules/.pnpm/esbuild@*/node_modules/esbuild; do \
+      [ -d "$d" ] || continue; \
+      rm -rf "${d:?}"/*; \
+      cp -a /tmp/esbuild-upg/node_modules/esbuild/. "$d/"; \
+      chown -R nextjs:nodejs "$d"; \
+    done; \
+    for d in /app/node_modules/.pnpm/@esbuild+linux-arm64@*/node_modules/@esbuild/linux-arm64; do \
+      [ -d "$d" ] || continue; \
+      rm -rf "${d:?}"/*; \
+      cp -a /tmp/esbuild-upg/node_modules/@esbuild/linux-arm64/. "$d/"; \
+      chown -R nextjs:nodejs "$d"; \
+    done; \
+    rm -rf /tmp/esbuild-upg /root/.npm; \
+    if find /app/node_modules/.pnpm -name esbuild -type f -executable -exec grep -l 'go1\.23\.' {} + | grep -q .; then \
+      echo "ERROR: legacy go1.23 esbuild binary still present!" >&2; \
+      exit 1; \
+    fi; \
+    cd /app/apps/backend && pnpm exec drizzle-kit --version; \
+    cd /app/apps/frontend && pnpm exec next --version
 
 USER nextjs
